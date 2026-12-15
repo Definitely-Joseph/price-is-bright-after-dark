@@ -421,7 +421,7 @@ const FIREBASE_CONFIG = {
    ===================================================================== */
 const GAME = {
   dbRoot: "priceIsBright/afterDark",   // everything is stored under this path (inside the main game's priceIsBright rule)
-  siteUrl: "https://cameronallen-bit.github.io/price-is-bright/after-dark/",
+  siteUrl: "https://definitely-joseph.github.io/price-is-bright-after-dark/",
   clockSeconds: 45,             // default guessing clock for a price item; the host can change it
   clockChoices: [20, 30, 45, 60, 90],
   movieClockSeconds: 30,        // default clock for a movie question (tap 1 of 4); the host can change it
@@ -738,7 +738,7 @@ function createFireStore() {
     claim: (path, id, stale) => db.ref(path).transaction(cur => (!cur || cur.id === id || (stale && stale(cur))) ? { id, at: firebase.database.ServerValue.TIMESTAMP } : undefined)
       .then(r => !!(r.committed && r.snapshot.val() && r.snapshot.val().id === id), e => { showDbError(e); return false; }),
     release: (path, id) => db.ref(path).transaction(cur => cur && cur.id === id ? null : undefined).then(() => true, () => true),
-    onDisconnectRemove(path) { db.ref(path).onDisconnect().remove().catch(showDbError); },
+    onDisconnectRemove(path) { return ok(db.ref(path).onDisconnect().remove()); },
     cancelDisconnect(path) { db.ref(path).onDisconnect().cancel().catch(() => {}); },
     onConnected(cb) { db.ref('.info/connected').on('value', s => cb(!!s.val())); },
     serverNow: () => clockNow() + offset
@@ -1158,7 +1158,7 @@ function stateOf(room) {
     phase: badItem ? 'lobby' : (s.phase || 'lobby'), index: badItem ? -1 : index, encore: badItem ? false : encore,
     total: badItem ? N_ITEMS : list.length,   // items in the set being played (the live game's or the encore's)
     endsAt: s.endsAt || 0, secs: s.secs || GAME.clockSeconds, revealAt: s.revealAt || 0,
-    shownAt: s.shownAt || 0, allIn: !!s.allIn, at: s.at || 0, skipAt: s.skipAt || 0, extAt: s.extAt || 0, bumper: s.bumper && s.bumper.at ? s.bumper : null,
+    shownAt: s.shownAt || 0, allIn: !!s.allIn, at: s.at || 0, instant:!!s.instant, skipAt: s.skipAt || 0, extAt: s.extAt || 0, bumper: s.bumper && s.bumper.at ? s.bumper : null,
     call: s.call && s.call.at ? s.call : null, card: s.card && s.card.at ? s.card : null
   };
 }
@@ -1234,12 +1234,31 @@ function planFor(st, res) { return pricePlan(res.price, res.mult > 1, teaseOf(st
 // When the price has landed on the big screen and the phones (a host skip lands it right away).
 function revealLandsAt(st, res) {
   if (!res) return Infinity;
+  if(st.instant)return st.revealAt;
   if (st.skipAt && st.skipAt >= st.revealAt) return st.skipAt + 300;
   return st.revealAt + (isMovieRes(res) ? MOVIE_PLAN.land : planFor(st, res).flare);
 }
 
 const namedPlayers = room => ents(room && room.players).filter(([, p]) => p && p.name);
-const guessesFor = (room, i, enc) => { const g = enc ? room && room.encore && room.encore.guesses : room && room.guesses; return (g && g[i]) || {}; };
+// Resolve the most recent on-time submission. A delayed edit cannot erase a valid answer.
+function guessesFor(room,i){
+ const raw=room?.guesses?.[i]||{};
+ if(isAsync(room))return raw;
+ const st=room?.state, live=st?.index===+i&&['item','reveal'].includes(st.phase);
+ const windowInfo=live?st:room?.roundTimes?.[i];
+ const start=windowInfo?.shownAt||0, end=windowInfo?.endsAt||0;
+ const out={};
+ for(const [id,g] of ents(raw)){
+   let best=null, bestKey='';
+   for(const [key,a] of [['',g],...ents(g.entries)]){
+     if(!a.v || (start && a.turn!=null && a.turn!==start))continue;
+     if((start||end)&&(!Number.isFinite(a.t)||a.t<start||(end&&a.t>end)))continue;
+     if(!best||a.t>best.t||(a.t===best.t&&key>bestKey)){best=a;bestKey=key}
+   }
+   if(best)out[id]=g.x?{...best,x:g.x}:best;
+ }
+ return out;
+}
 // Connected players who can hold the clock.
 function onlineIds(room, enc) {
   const pres = (room && room.presence) || {};
@@ -1457,7 +1476,8 @@ function makeController(code) {
           break;
         }
         case 'reveal':
-          up[pre + 'results/' + st.index] = computeResult(st.index, room, overrides, st.encore);
+          up['roundTimes/'+st.index]={shownAt:st.shownAt,endsAt:Math.min(now,st.endsAt||now)};
+          up[pre + 'results/' + st.index] = computeResult(st.index, {...room,state:{...room.state,endsAt:Math.min(now,st.endsAt||now)}}, overrides, st.encore);
           up['state/revealAt'] = now; up['state/skipAt'] = null;
           if (!st.endsAt || st.endsAt > now) up['state/endsAt'] = now;
           up['state/phase'] = 'reveal';   // Publish the phase after its data, including in a local demo room.
@@ -1477,7 +1497,8 @@ function makeController(code) {
         case 'end': up['state/phase'] = 'end'; up['state/at'] = now; break;
         // The encore: snapshot the pool and go straight to its first item, for everyone in the room.
         case 'jump': up.state = { phase: 'item', index: arg, shownAt: now, secs: T, endsAt: 0, revealAt: 0, allIn: false }; up['results/' + arg] = null; up['guesses/' + arg] = null; break;
-        case 'restart': up.state = { phase: 'lobby', index: -1 }; up.guesses = null; up.results = null; up.encore = null; up.evote = null; up.call = null; break;
+        case 'restart': up.state = { phase: 'lobby', index: -1 }; up.guesses = null; up.results = null; up.encore = null; up.evote = null; up.call = null; up.roundTimes=null;
+          for(const [id] of namedPlayers(room))up['players/'+id+'/poll']=null; break;
         default: return false;
       }
       return store.update(base, up);
@@ -1494,16 +1515,17 @@ function makeController(code) {
       if (!c || !c.at || !['reveal', 'standings'].includes(s.phase)) { callAll = 0; return; }
       const now = store.serverNow();
       if (c.end) { if (now >= c.end + CALL_OUTRO && callShown !== c.end) { callShown = c.end; Promise.resolve(ctl.act('show', c.to)).then(ok => { if (!ok) callShown = 0; }); } return; }
+      if(now-c.at>=60000){ctl.act('endcall');return}
       const t = callTally(room);
       if (!t.n || t.done < t.n) { callAll = 0; return; }
       if (!callAll) callAll = now; else if (now - callAll > 1200) { callAll = 0; ctl.act('endcall'); }
     },
-    // End the clock early once every connected player has a guess in (in the encore, every connected encore player).
+    // A dropped connection must not shorten the clock for a player who has yet to answer.
     autoEnd() {
       if (!room) return;
       const st = stateOf(room), set = settingsOf(room), now = store.serverNow();
       if (!set.autoEnd || st.phase !== 'item' || !st.endsAt || st.allIn || st.endsAt - now < 2600) return;
-      const on = onlineIds(room, st.encore); if (!on.length) return;
+      const on = namedPlayers(room).map(([id])=>id); if (!on.length) return;
       const g = guessesFor(room, st.index, st.encore);
       if (!on.every(pid => g[pid] && g[pid].v > 0 && !g[pid].e)) return;   // (After Dark: e, changing map answers)
       // After the host adds time, only end early once someone locks in (or changes) a guess after that.
@@ -2252,10 +2274,14 @@ function nameForm(){
  };
  if(matchMedia('(pointer:fine)').matches)$('#name').focus()
 }
-function watchPresence(){
+const connectionId=rid();
+let presenceAttempt=0;
+async function watchPresence(){
  if(!active||!pid||asMode||!room?.players?.[pid])return;
- const p=base+'/presence/'+pid;
- store.onDisconnectRemove(p);store.set(p,true)
+ const p=base+'/presence/'+pid+'/'+connectionId;
+ const attempt=++presenceAttempt;
+ const ready=await store.onDisconnectRemove(p);
+ if(ready!==false&&attempt===presenceAttempt&&active&&connected&&room?.players?.[pid])store.set(p,true)
 }
 let unsub,active=false,connected=false;
 function listen(){
@@ -2386,7 +2412,7 @@ function hostCue(){
   <div class="actions">${closed?action('announce','Copy results','btn','copy')+action('recount','Recount')+action('reopen','Reopen game'):action('closeGame','Close and score','btn','trophy')+action('remind','Copy reminder')}</div>`);
   return
  }
- let st=stateOf(room),c=clockInfo(st,now()),p=ctl.primary(),it=view(st.index),phase=st.phase,got=tallyCount(st.index),n=namedPlayers(room).filter(([id])=>room.presence?.[id]||guessesFor(room,st.index)[id]?.v>0).length,s=room.screen?.sound;
+ let st=stateOf(room),c=clockInfo(st,now()),p=ctl.primary(),it=view(st.index),phase=st.phase,got=tallyCount(st.index),n=namedPlayers(room).length,s=room.screen?.sound;
  let special=st.bumper||st.call;
  let title=st.bumper?'Sponsor spot':st.call?'Incoming call':({lobby:'Players are joining',item:it?.name||it?.film,reveal:st.card?'The Trump Card':'Answer reveal',standings:'Leaderboard',final:'Final results',poll:'Lobby poll',end:'That’s a wrap!'})[phase];
  let status=st.bumper?Math.max(0,Math.ceil(st.bumper.dur-(now()-st.bumper.at)/1000))+'s':st.call?callTally(room).up+' picked up':phase==='item'?(c.mode==='up'?'Locked':c.mode==='run'?c.sec+'s':'Open'):(phase==='lobby'?onlineIds(room).length+' online':'');
@@ -2407,7 +2433,7 @@ function hostDetails(){
  if(asMode)html=room.async?.final?`<h3>Final standings</h3>${boardRows(asyncTally(room).list)}`:`<h3>Player link</h3><p class="long">${urlBreaks(shareJoinUrl(code))}</p>${action('invite','Copy invitation','mini','copy')}`;
  else if(st.phase==='lobby')html=`<div class="row"><div class="qr">${qr()}</div><div class="stack tight grow"><div class="label">Join link</div><p class="long">${demo?'Same browser only':urlBreaks(shareJoinUrl(code))}</p>${link(joinUrl(code),'Open player view','mini','people',true)}</div></div><small>Space advances the show. Press ? for more shortcuts.</small>`;
  else if(['final','end','poll'].includes(st.phase))html=boardRows(standings(room,26));
- else if(st.call)html=`<p>${callTally(room).done} of ${callTally(room).n} finished the call. Question 14 begins automatically when everyone hangs up.</p>`;
+ else if(st.call)html=`<p>${callTally(room).done} of ${callTally(room).n} finished the call. Unanswered calls close after 20 seconds. Question 14 follows when everyone finishes or after one minute.</p>`;
  else if(it)html=`<div class="bar"><div class="label">Answer · Host only</div>${action('edit:'+i,'Edit','mini','edit')}</div><h3 class="gold">${esc(answerOf(it))}</h3><p>${esc(it.reveal)}</p>
  ${r?'<div class="rule"></div><h3>'+(it.map?r.ok+' perfect routes':isMovie(it)?r.ok+' of '+r.n+' correct':'Closest · '+esc(joinNames(nameList(Object.keys(r.closest||{}),r))))+'</h3>':''}
  ${it.map&&r?`<small>Tap an answer to change its credit.</small>${ents(guessesFor(room,i)).map(([id,g])=>`<div class="stack tight"><b>${esc(room.players?.[id]?.name)}</b><div class="row wrap tight">${mapTyped(g,7).map((v,k)=>action('fix:'+i+':'+id+':'+k,(k+1)+' '+esc(v||'—'),'mini '+(mapHitsFor(it,g)[k]?'mint':'danger'),'',!v?'disabled':'')).join('')}</div></div>`).join('')}`:''}`;
@@ -2468,7 +2494,7 @@ function settingsPage(body){
 }
 controls.setClose=()=>{const t=$('#closeAt').value,v=t?zonedToEpoch(t):null;if(t&&!(v>now()))return toast('Choose a future time.');return store.set(base+'/meta/closeAt',v).then(ok=>ok&&toast('Close time updated'))};
 controls.soundTest=()=>{Sfx.on=true;chrome();Sfx.doorBell()};
-controls.reset=()=>ask('Restart this game?','All guesses and scores will clear. Everyone stays in the lobby.','Restart',async()=>{await ctl.act('restart');controls.tab('show')});
+controls.reset=()=>ask('Restart this game?','All guesses, votes and scores will clear. Everyone stays in the lobby.','Restart',async()=>{await ctl.act('restart');controls.tab('show')});
 controls.deleteRoom=()=>ask('Delete this room?','This permanently removes all players, answers and scores for room '+code+'.','Delete',async()=>{if(await store.remove(base)){KV.set(recentKey,JSON.stringify(recents().filter(x=>x.c!==code)));location.assign(hostUrl(''))}});
 controls.closeGame=()=>ask('Close and score?','New guesses will stop and everyone will see the results.','Close game',()=>closeAsync());
 controls.recount=()=>closeAsync();
@@ -2708,13 +2734,20 @@ function question(st){
   if(mine)changed($('#running'),fmtPts(mine.total)+' pts');
   changed($('#bulb-track'),footlights(i,hide))
  }
+ let sequence=0,mapTimer;
+ function submitLive(data){
+  const id=String(Date.now()).padStart(13,'0')+'-'+connectionId+'-'+String(++sequence).padStart(6,'0');
+  const target=base+'/guesses/'+i+'/'+pid+'/entries/'+id;
+  store.set(target,{...data,turn:st.shownAt,t:store.TS}).then(ok=>{if(!ok)toast('Couldn’t save. Please try again.')})
+ }
  function commit(data,expired=false){
+  clearTimeout(mapTimer);mapTimer=null;
   if(!expired&&!open())return;
   if(sheet.open)sheet.close();
   KV.del(keyDraft);edit=false;draft={};if(!expired)Sfx.pop();
   if(asMode){lockAsync(i,data);return}
-  const target=base+'/guesses/'+i+'/'+pid;
-  store.set(target,{...data,t:store.TS}).then(ok=>{if(!ok)toast('Couldn’t save. Please try again.')})
+  submitLive(data)
+
  }
  function answers(){
   inputs.innerHTML=`<div class="choices" id="choices">${it.choices.map((a,j)=>`<button type="button" class="option ans" style="--i:${j}" ${big?'disabled':''}><span class="letter">${LETTERS[j]}</span><span class="grow">${esc(a)}</span><b class="votePct"></b></button>`).join('')}</div>
@@ -2790,10 +2823,19 @@ function question(st){
   svg.onclick=e=>{let n=e.target.closest('[data-k]');if(n)focusState(+n.dataset.k)};
   $('#map-entry').onsubmit=e=>{e.preventDefault();focusState(tour===6?-1:tour+1)};
   $('#map-all').onclick=()=>focusState(-1);
-  field.oninput=()=>{if(tour>=0){values[tour]=field.value;draft.states=values;save();update()}};
+  // Save partial routes while the clock is open. They count at expiry but cannot trigger early lock.
+  function saveRoute(){
+   clearTimeout(mapTimer);mapTimer=null;
+   if(!asMode&&edit&&open()&&current===key&&filled())submitLive({v:1,s:mapPack(values),e:1})
+  }
+  field.oninput=()=>{if(tour>=0&&open()){
+   values[tour]=field.value;draft.states=values;save();update();
+   if(!asMode){edit=true;clearTimeout(mapTimer);if(st.endsAt&&st.endsAt-now()<1500)saveRoute();else mapTimer=setTimeout(saveRoute,150)}
+  }};
+  field.onblur=()=>{if(mapTimer){saveRoute();mapTimer=null}};
   lock.onclick=()=>{
    if(!open())return;
-   if(guess(i)&&!edit){edit=true;store.set(base+'/guesses/'+i+'/'+pid+'/e',1);update();return}
+   if(guess(i)&&!edit){edit=true;saveRoute();update();return}
    if(!filled())return;focusState(-1,false);commit({v:1,s:mapPack(values)})
   };
   edit=!!guess(i)?.e;update();
@@ -2806,7 +2848,7 @@ function question(st){
    }
   }
   drawMap.update=()=>{update();if(tour<0)cam.go(cam.all(),260)};
-  onLeave=()=>cam.stop()
+  onLeave=()=>{clearTimeout(mapTimer);cam.stop()}
  }
  function paintFacts(t){
   if(mv||!it.facts)return;
@@ -2825,13 +2867,13 @@ function question(st){
   $$('.timer-lamps i').forEach((b,k)=>b.classList.toggle('out',lock||k>=Math.ceil((c.frac??1)*15)));
   if(sound&&sec>0&&sec<=10&&conf().buzzer)Sfx.tick(sec<5);
   if(c.mode==='up'&&!wasUp){if(sheet.open)sheet.close();if(sound)conf().buzzer?Sfx.buzzer():Sfx.shopChime();wasUp=true;
-   if(!big&&map&&!asMode&&(!guess(i)||edit)&&values.some(x=>x.trim()))commit({v:1,s:mapPack(values)},true);
+   if(!big&&map&&!asMode){clearTimeout(mapTimer);values=mapTyped(guess(i),7);edit=false}
    if(!mv)priceInput(true);else if(!map)paintChoices(true,false);else drawMap.update?.()
   }
   if(c.mode==='run')wasUp=false
  }
  function updateCount(){
-  const n=tallyCount(i),m=namedPlayers(room).filter(([id])=>room.presence?.[id]||guessesFor(room,i)[id]?.v>0).length;
+  const n=tallyCount(i),m=namedPlayers(room).length;
   changed($('#answered'),asMode?it.double?'Double points':map?'150 pts each':mv?'1,000 pts':'Up to 1,000 pts':ic('people')+' '+n+' / '+m+' in')
  }
  function startReveal(s,r){
@@ -2844,7 +2886,7 @@ function question(st){
    if(sound&&now()-s.revealAt<700)Sfx.whir(Math.min(3,plan.land/1000))
   }
   if(asMode)feedback.innerHTML=action('skipReveal','Skip reveal','quiet','arrow');
-  controls.skipReveal=()=>{room.state.skipAt=now()-350;tick()};
+  controls.skipReveal=()=>{if(current===key&&room.state.phase==='reveal'){room.state.skipAt=room.state.revealAt;room.state.instant=true;tick()}};
   if(sound&&mv&&now()-s.revealAt<600)Sfx.drumroll(1.35)
  }
  function spin(s,r){
@@ -2984,7 +3026,7 @@ function phone(c,after){
   $('#incoming').hidden=true;$('#callVideo').hidden=true;$('#over').hidden=false
  }
  function hang(watched=false){
-  if(done||ending||current!=='phone')return;
+  if(status>=3||done||ending||current!=='phone')return;
   report(watched?3:4);stop();Sfx.hangup();changed($('#over'),'<h2>Call ended</h2><p>Waiting for the rest of the room…</p>');
   if(after)ending=now()
  }
@@ -2992,7 +3034,7 @@ function phone(c,after){
  controls.answer=()=>{
   if(status>=2||ending||current!=='phone')return;
   report(2);$('#incoming').hidden=true;$('#callVideo').hidden=false;
-  play=attachMovie(v,'call');v.onended=()=>hang(true);play()
+  play=attachMovie(v,'call');v.onended=()=>hang(true);v.onerror=()=>{toast('Video unavailable. Skipping the call.');hang(false)};play()
  };
  refresh=()=>{
   if(big){
@@ -3011,6 +3053,7 @@ function phone(c,after){
     changed($('#over'),t<CALL_SEGUE?'<h2>Call ended</h2>':`<div class="enter stack"><div class="label">Question ${c.to+1}</div><h1>${esc(itemsOf(room)[c.to]?.callSegue)}</h1></div>`);
     if(after&&!done&&t>=CALL_OUTRO){done=true;after()}return
   }
+  if(!ending&&!big&&status<3&&((status<2&&age>=20000)||age>=60000)){hang(false);return}
   if(!big&&age>=0&&status<2&&Math.floor(age/3800)>lastRing){lastRing=Math.floor(age/3800);Sfx.ring()}
  };
  refresh();tick()
@@ -3075,7 +3118,9 @@ controls.recap=()=>{
  }).join('')}</div>`,true)
 };
 function resultsScreen(s){
- const key=s.phase+'-'+s.at+'-'+s.index;
+ const scene=s.phase+'-'+s.at+'-'+s.index;
+ const key=scene+'|'+JSON.stringify([room.players,room.results,room.async?.final,room.meta?.status]);
+ const repaint=current.startsWith(scene+'|');
  if(current===key){refresh();return}
  const end=s.phase==='end',poll=s.phase==='poll',final=s.phase==='final',live=!asMode||closed(),list=ranking(),champ=winners(list);
  const win=champ.length>0?esc(joinNames(champ,4)):'No scores yet';
@@ -3093,6 +3138,7 @@ function resultsScreen(s){
   <div class="actions">${buttons}</div></div></div>`;
  else html=`<div class="panel stack scores"><div class="label middle">After question ${s.index+1}</div><h1 class="middle">Leaderboard</h1>${boardRows(list,true)}</div>`;
  mount(key,'party',`<section class="screen finish enter">${html}</section>`);
+ if(repaint)return;
  if(final&&list.length){
   let age=now()-s.at;
   if(age<3700&&!calmMotion()&&!solo){
